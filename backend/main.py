@@ -11,33 +11,60 @@ from fastapi.staticfiles import StaticFiles
 from tensorflow.keras.layers import LSTM, Dense, Dropout
 from tensorflow.keras.models import Sequential
 
+# 1. Load Paths & Environment Variables
+BASE_DIR = Path(__file__).resolve().parent.parent
+STATIC_DIR = BASE_DIR / "frontend" / "static"
+VIDEO_DIR = BASE_DIR / "frontend" / "Sign_Library"
+MODEL_PATH = Path(__file__).resolve().parent / "models" / "action_v4.h5"
+
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    # Search both the root directory and backend folder for .env
+    load_dotenv(BASE_DIR / ".env")
+    load_dotenv(Path(__file__).resolve().parent / ".env")
 except ImportError:
     pass
 
+# 2. Gemini Client Setup (Supports both google-genai and legacy google-generativeai)
 try:
     from google import genai
 except ImportError:
     genai = None
 
+try:
+    import google.generativeai as legacy_genai
+except ImportError:
+    legacy_genai = None
+
 GEMINI_MODEL = "gemini-2.5-flash"
-PAUSE_SECONDS = 1.5
+api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
 
-# practice.html's confidence meter and auto-advance-when-matched feature
-# both depend on receiving this "telemetry" message every frame - it is a
-# real feature, not a debug aid, so it stays on by default. translate.html
-# doesn't use it and safely ignores it. Only turn this off if profiling
-# shows the extra send_json call is actually a bottleneck, which is
-# unlikely compared to the MediaPipe/model calls.
+gemini_client = None
+legacy_model = None
+
+if api_key:
+    if genai is not None:
+        try:
+            gemini_client = genai.Client(api_key=api_key)
+            print("[Gemini] Connected using google-genai SDK.")
+        except Exception as e:
+            print(f"[Gemini] google-genai init error: {e}")
+    elif legacy_genai is not None:
+        try:
+            legacy_genai.configure(api_key=api_key)
+            legacy_model = legacy_genai.GenerativeModel(GEMINI_MODEL)
+            print("[Gemini] Connected using google-generativeai legacy SDK.")
+        except Exception as e:
+            print(f"[Gemini] google-generativeai init error: {e}")
+    else:
+        print("[Gemini] No Google GenAI SDK installed. Run: pip install google-genai")
+else:
+    print("[Gemini] API Key missing. Sentences will use local fallback.")
+
+# 3. Application Constants
+PAUSE_SECONDS = 2.0  # Time with hands dropped to trigger full sentence synthesis
 DEBUG_TELEMETRY = True
-
-# Frames with no detected hand are tolerated up to this many times in a row
-# before the in-progress 30-frame sequence buffer is thrown away.
 MISS_TOLERANCE = 4
-
-# Frames are downscaled to this width before MediaPipe processing.
 PROCESS_WIDTH = 480
 
 DISPLAY_MAP = {
@@ -50,34 +77,14 @@ DISPLAY_MAP = {
     "MyNameIs": "My Name Is",
     "Krishna": "Krishna",
     "Sorry": "Sorry",
+    "Want": "Want",
+    "Where": "Where",
 }
-
-
-def create_gemini_client():
-    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-    if not api_key:
-        print("[Gemini] API Key missing. Sentences will use local fallback.")
-        return None
-    if genai is None:
-        return None
-    return genai.Client(api_key=api_key)
-
-
-gemini_client = create_gemini_client()
 
 app = FastAPI(title="ISL Translator Web App")
 
-BASE_DIR = Path(__file__).parent.parent
-STATIC_DIR = BASE_DIR / "frontend" / "static"
-VIDEO_DIR = BASE_DIR / "frontend" / "Sign_Library"
-MODEL_PATH = Path(__file__).parent / "models" / "action_v4.h5"
-
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-# Pages reference their assets as relative paths ("assets/styles.css",
-# "assets/site.js", "./assets/avatar.js" in translate.html's module import)
-# which resolve to /assets/... at the site root - not /static/assets/...
-# This mount is what makes those requests actually resolve instead of 404ing.
 ASSETS_DIR = STATIC_DIR / "assets"
 if ASSETS_DIR.exists():
     app.mount("/assets", StaticFiles(directory=str(ASSETS_DIR)), name="assets")
@@ -85,7 +92,12 @@ if ASSETS_DIR.exists():
 if VIDEO_DIR.exists():
     app.mount("/videos", StaticFiles(directory=str(VIDEO_DIR)), name="videos")
 
-actions = np.array(["Namaste", "Help", "Doctor", "Medicine", "Water", "Hello", "MyNameIs", "Krishna", "Sorry", "Neutral"])
+# 12 action classes matching your retrained action_v4.h5 model
+actions = np.array([
+    "Namaste", "Help", "Doctor", "Medicine", "Water",
+    "Hello", "MyNameIs", "Krishna", "Sorry", "Neutral",
+    "Want", "Where"
+])
 threshold = 0.60
 
 model = Sequential()
@@ -95,10 +107,10 @@ model.add(LSTM(128, return_sequences=False, activation="tanh"))
 model.add(Dropout(0.2))
 model.add(Dense(64, activation="relu"))
 model.add(Dense(32, activation="relu"))
-model.add(Dense(10, activation="softmax"))
+model.add(Dense(len(actions), activation="softmax"))
 
 model.load_weights(str(MODEL_PATH))
-model.predict_on_batch(np.zeros((1, 30, 144), dtype=np.float32))  # warm-up at startup
+model.predict_on_batch(np.zeros((1, 30, 144), dtype=np.float32))
 
 mp_holistic = mp.solutions.holistic
 holistic = mp_holistic.Holistic(
@@ -141,9 +153,6 @@ def _extract_keypoints(results) -> np.ndarray:
 
 
 def _decode_frame_bytes(payload: bytes) -> np.ndarray | None:
-    """Decodes a raw JPEG byte payload sent as a binary WebSocket message.
-    No base64/JSON wrapping - this is the ~33% smaller, no-parse-overhead
-    path compared to the old base64-in-a-JSON-string transport."""
     try:
         frame_np = np.frombuffer(payload, dtype=np.uint8)
         return cv2.imdecode(frame_np, cv2.IMREAD_COLOR)
@@ -160,7 +169,6 @@ def _downscale(frame: np.ndarray) -> np.ndarray:
 
 
 def _process_frame_sync(frame: np.ndarray):
-    """Runs on a worker thread via asyncio.to_thread."""
     frame = _downscale(frame)
     image_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     return holistic.process(image_rgb)
@@ -171,12 +179,21 @@ def _predict_sync(sequence: list) -> np.ndarray:
 
 
 async def fetch_gemini_sentence(ws: WebSocket, signed_words: list):
+    print(f"\n[Gemini] Translating buffer: {signed_words}")
     prompt = (
-        "Convert these Indian Sign Language keywords into one short, natural, "
-        "grammatically complete English sentence with proper punctuation and capitalization. "
-        f"Return ONLY the sentence, without quotes or explanations. Keywords: {', '.join(signed_words)}"
+        "You are an Indian Sign Language (ISL) translator. Convert the following sequence of recognized "
+        "ISL keywords into one fluent, natural, grammatically complete English sentence. "
+        "Infer missing pronouns, articles, and prepositions naturally.\n"
+        "Examples:\n"
+        "- ['Want', 'Water'] -> 'I want some water, please.'\n"
+        "- ['Where', 'Doctor'] -> 'Where is the doctor?'\n"
+        "- ['Help'] -> 'Can someone help me?'\n"
+        "- ['Doctor', 'Medicine'] -> 'The doctor gave medicine.'\n"
+        f"Keywords: {', '.join(signed_words)}\n"
+        "Output ONLY the final English sentence, without quotation marks or explanations."
     )
     fluent_sentence = ""
+
     if gemini_client is not None:
         try:
             gemini_response = await asyncio.to_thread(
@@ -185,13 +202,22 @@ async def fetch_gemini_sentence(ws: WebSocket, signed_words: list):
                 contents=prompt,
             )
             fluent_sentence = (gemini_response.text or "").strip().strip('"')
+            print(f"[Gemini] Output: {fluent_sentence}")
         except Exception as error:
-            print(f"[Gemini] Call error: {error}")
+            print(f"[Gemini] API error: {error}")
+    elif legacy_model is not None:
+        try:
+            gemini_response = await asyncio.to_thread(legacy_model.generate_content, prompt)
+            fluent_sentence = (gemini_response.text or "").strip().strip('"')
+            print(f"[Gemini Legacy] Output: {fluent_sentence}")
+        except Exception as error:
+            print(f"[Gemini] API error: {error}")
 
     if not fluent_sentence:
         fluent_sentence = " ".join(signed_words).capitalize()
         if not fluent_sentence.endswith((".", "!", "?")):
             fluent_sentence += "."
+        print(f"[Gemini] Used fallback: {fluent_sentence}")
 
     try:
         await ws.send_json({"type": "sentence", "text": fluent_sentence})
@@ -213,22 +239,17 @@ async def read_html(filename: str) -> FileResponse:
 async def websocket_endpoint(websocket: WebSocket) -> None:
     await websocket.accept()
 
-    # --- Latest-frame-only pipeline -------------------------------------
     conn_state = {"payload": None, "disconnected": False}
     new_frame = asyncio.Event()
 
     async def reader():
         try:
             while True:
-                # receive() gives us the raw message so we can branch on
-                # binary vs text - lets old base64/text clients keep working
-                # during rollout, while new clients use the faster binary path.
                 message = await websocket.receive()
                 if "bytes" in message and message["bytes"] is not None:
                     conn_state["payload"] = message["bytes"]
                     new_frame.set()
                 elif "text" in message and message["text"] is not None:
-                    # Legacy fallback: old clients sending base64 text frames.
                     import base64
                     text = message["text"]
                     encoded = text.split(",", 1)[1] if "," in text else text
@@ -242,7 +263,6 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             new_frame.set()
 
     reader_task = asyncio.create_task(reader())
-    # ----------------------------------------------------------------------
 
     sequence = []
     cooldown = 0
@@ -250,7 +270,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     last_detection_time = time.monotonic()
 
     last_raw_word = ""
-    global_last_word = ""  # left as-is
+    global_last_word = ""
 
     consecutive_predictions = []
     REQUIRED_CONSECUTIVE_FRAMES = 2
@@ -274,6 +294,9 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
                 if hands_detected:
                     miss_streak = 0
+                    # Keeps the sentence timer alive while hands are actively moving
+                    last_detection_time = time.monotonic()
+
                     keypoints = _extract_keypoints(results)
                     sequence.append(keypoints)
                     sequence = sequence[-30:]
@@ -299,20 +322,21 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                             if confidence >= threshold:
                                 if current_action == "Neutral":
                                     last_raw_word = ""
+                                    global_last_word = ""
                                     consecutive_predictions.clear()
                                 else:
                                     consecutive_predictions.append(raw_word)
                                     if len(consecutive_predictions) >= REQUIRED_CONSECUTIVE_FRAMES:
                                         if len(set(consecutive_predictions)) == 1:
-                                            cooldown = 10
+                                            cooldown = 8
                                             sequence = []
 
                                             if raw_word != last_raw_word and raw_word != global_last_word:
                                                 word_buffer.append(formatted_word)
-                                                last_detection_time = time.monotonic()
                                                 last_raw_word = raw_word
                                                 global_last_word = raw_word
                                                 response_payload = {"type": "word", "text": formatted_word}
+                                                print(f"[Buffer] Appended '{formatted_word}' -> current: {word_buffer}")
 
                                             consecutive_predictions.clear()
                                         else:
@@ -326,10 +350,13 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         consecutive_predictions.clear()
                         last_raw_word = ""
 
+            # Check if the signer completed their sentence and lowered hands
             pause_duration = time.monotonic() - last_detection_time
             if word_buffer and pause_duration >= PAUSE_SECONDS:
                 signed_words = word_buffer.copy()
                 word_buffer.clear()
+                last_raw_word = ""
+                global_last_word = ""
                 asyncio.create_task(fetch_gemini_sentence(websocket, signed_words))
 
             try:

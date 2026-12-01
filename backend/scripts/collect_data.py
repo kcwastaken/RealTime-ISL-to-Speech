@@ -8,19 +8,20 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 DATA_PATH = BASE_DIR / "data" / "mp_data"
 
-actions = np.array(["Namaste", "Help", "Doctor", "Medicine", "Water", "Hello", "MyNameIs", "Krishna", "Sorry", "Neutral"])
-no_sequences = 30
+# Only record the 2 target words
+actions = np.array(["Want", "Where"])
+no_sequences = 90
 sequence_length = 30
 
 for action in actions:
-    for sequence in range(30, 90):
+    for sequence in range(no_sequences):
         os.makedirs(DATA_PATH / action / str(sequence), exist_ok=True)
 
 mp_holistic = mp.solutions.holistic
 mp_drawing = mp.solutions.drawing_utils
 
 def extract_keypoints(results) -> np.ndarray:
-    # 1. Left Hand: Wrist shift & bounding box scaling
+    # 1. Left Hand: Wrist shift & bounding box scaling (63 values)
     lh = np.zeros(21 * 3)
     if results.left_hand_landmarks:
         wrist = results.left_hand_landmarks.landmark[0]
@@ -31,7 +32,7 @@ def extract_keypoints(results) -> np.ndarray:
             lh_coords = lh_coords / max_val
         lh = lh_coords.flatten()
 
-    # 2. Right Hand: Wrist shift & bounding box scaling
+    # 2. Right Hand: Wrist shift & bounding box scaling (63 values)
     rh = np.zeros(21 * 3)
     if results.right_hand_landmarks:
         wrist = results.right_hand_landmarks.landmark[0]
@@ -42,7 +43,7 @@ def extract_keypoints(results) -> np.ndarray:
             rh_coords = rh_coords / max_val
         rh = rh_coords.flatten()
 
-    # 3. Pose: Vectors scaled by shoulder width
+    # 3. Pose: Vectors scaled by shoulder width (18 values)
     pose_features = np.zeros(18)
     if results.pose_landmarks:
         pose = results.pose_landmarks.landmark
@@ -71,7 +72,11 @@ def extract_keypoints(results) -> np.ndarray:
 cap = cv2.VideoCapture(0)
 with mp_holistic.Holistic(min_detection_confidence=0.5, min_tracking_confidence=0.5) as holistic:
     for action in actions:
-        for sequence in range(30, 90):
+        # 3 second pause between actions so you can prepare your hands
+        print(f"\n[INFO] Get ready to record: {action}")
+        cv2.waitKey(3000)
+
+        for sequence in range(no_sequences):
             for frame_num in range(sequence_length):
                 ret, frame = cap.read()
                 if not ret:
@@ -86,16 +91,16 @@ with mp_holistic.Holistic(min_detection_confidence=0.5, min_tracking_confidence=
                 mp_drawing.draw_landmarks(image, results.right_hand_landmarks, mp_holistic.HAND_CONNECTIONS)
                 mp_drawing.draw_landmarks(image, results.pose_landmarks, mp_holistic.POSE_CONNECTIONS)
 
-                # Visual cues for recording intervals
+                # Visual cues
                 if frame_num == 0:
                     cv2.putText(image, 'STARTING COLLECTION', (120, 200),
                                 cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 4, cv2.LINE_AA)
-                    cv2.putText(image, f'Collecting: {action} | Video #{sequence + 1}', (15, 30),
+                    cv2.putText(image, f'Collecting: {action} | Video #{sequence + 1}/90', (15, 30),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2, cv2.LINE_AA)
                     cv2.imshow('OpenCV Feed', image)
-                    cv2.waitKey(2000)
+                    cv2.waitKey(1500) # Short reset pause
                 else:
-                    cv2.putText(image, f'Collecting: {action} | Video #{sequence + 1}', (15, 30),
+                    cv2.putText(image, f'Collecting: {action} | Video #{sequence + 1}/90', (15, 30),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2, cv2.LINE_AA)
                     cv2.imshow('OpenCV Feed', image)
 
