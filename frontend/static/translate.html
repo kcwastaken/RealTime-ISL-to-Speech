@@ -397,7 +397,7 @@
     });
     dictGrid.appendChild(item);
   });
-  document.getElementById("dictBtn").addEventListener("click", () => dictModal.classList.add("is-open"));
+  document.getElementById("dictBtn")?.addEventListener("click", () => dictModal.classList.add("is-open"));
   document.getElementById("dictClose").addEventListener("click", () => dictModal.classList.remove("is-open"));
   dictModal.addEventListener("click", (e) => { if (e.target === dictModal) dictModal.classList.remove("is-open"); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") dictModal.classList.remove("is-open"); });

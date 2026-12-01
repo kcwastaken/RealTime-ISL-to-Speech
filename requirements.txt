@@ -1,6 +1,7 @@
 fastapi
-uvicorn
+uvicorn[standard]
 websockets
+python-dotenv
 google-genai
 # TensorFlow 2.16 is compatible with MediaPipe's protobuf < 5 requirement.
 tensorflow==2.16.1

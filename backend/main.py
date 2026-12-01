@@ -5,7 +5,7 @@ from pathlib import Path
 import cv2
 import mediapipe as mp
 import numpy as np
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from tensorflow.keras.layers import LSTM, Dense, Dropout
@@ -113,10 +113,6 @@ model.load_weights(str(MODEL_PATH))
 model.predict_on_batch(np.zeros((1, 30, 144), dtype=np.float32))
 
 mp_holistic = mp.solutions.holistic
-holistic = mp_holistic.Holistic(
-    min_detection_confidence=0.5,
-    min_tracking_confidence=0.5,
-)
 
 
 def _extract_keypoints(results) -> np.ndarray:
@@ -168,10 +164,10 @@ def _downscale(frame: np.ndarray) -> np.ndarray:
     return cv2.resize(frame, (PROCESS_WIDTH, int(h * scale)), interpolation=cv2.INTER_AREA)
 
 
-def _process_frame_sync(frame: np.ndarray):
+def _process_frame_sync(holistic_instance, frame: np.ndarray):
     frame = _downscale(frame)
     image_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    return holistic.process(image_rgb)
+    return holistic_instance.process(image_rgb)
 
 
 def _predict_sync(sequence: list) -> np.ndarray:
@@ -225,6 +221,11 @@ async def fetch_gemini_sentence(ws: WebSocket, signed_words: list):
         pass
 
 
+@app.get("/health")
+async def health_check() -> dict[str, str]:
+    return {"status": "ok"}
+
+
 @app.get("/")
 async def read_index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
@@ -232,12 +233,22 @@ async def read_index() -> FileResponse:
 
 @app.get("/{filename}.html")
 async def read_html(filename: str) -> FileResponse:
-    return FileResponse(STATIC_DIR / f"{filename}.html")
+    target = (STATIC_DIR / f"{filename}.html").resolve()
+    if target.parent != STATIC_DIR.resolve() or not target.is_file():
+        raise HTTPException(status_code=404, detail="Page not found")
+    return FileResponse(target)
 
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
     await websocket.accept()
+
+    # Isolate stateful MediaPipe tracking per WebSocket connection.
+    holistic = await asyncio.to_thread(
+        mp_holistic.Holistic,
+        min_detection_confidence=0.5,
+        min_tracking_confidence=0.5,
+    )
 
     conn_state = {"payload": None, "disconnected": False}
     new_frame = asyncio.Event()
@@ -289,7 +300,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             response_payload = {"type": "empty"}
 
             if frame is not None:
-                results = await asyncio.to_thread(_process_frame_sync, frame)
+                results = await asyncio.to_thread(_process_frame_sync, holistic, frame)
                 hands_detected = results.left_hand_landmarks or results.right_hand_landmarks
 
                 if hands_detected:
@@ -372,3 +383,4 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             await reader_task
         except (asyncio.CancelledError, WebSocketDisconnect):
             pass
+        await asyncio.to_thread(holistic.close)

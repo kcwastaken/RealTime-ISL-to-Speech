@@ -1,0 +1,16 @@
+.git
+.gitignore
+.env
+__pycache__/
+**/__pycache__/
+*.pyc
+archive/
+backend/scripts/
+backend/models/action.h5
+backend/models/action_v2.h5
+backend/models/action_v3.h5
+backend/models/isl_model.pkl
+data/
+myenv/
+venv_py11/
+*.blend
