@@ -8,6 +8,7 @@ import numpy as np
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 from tensorflow.keras.layers import LSTM, Dense, Dropout
 from tensorflow.keras.models import Sequential
 
@@ -92,6 +93,10 @@ if ASSETS_DIR.exists():
 if VIDEO_DIR.exists():
     app.mount("/videos", StaticFiles(directory=str(VIDEO_DIR)), name="videos")
 
+MODEL_STATIC_DIR = STATIC_DIR / "model"
+if MODEL_STATIC_DIR.exists():
+    app.mount("/model", StaticFiles(directory=str(MODEL_STATIC_DIR)), name="model")
+
 # 12 action classes matching your retrained action_v4.h5 model
 actions = np.array([
     "Namaste", "Help", "Doctor", "Medicine", "Water",
@@ -174,7 +179,11 @@ def _predict_sync(sequence: list) -> np.ndarray:
     return model.predict_on_batch(np.expand_dims(sequence, axis=0))[0]
 
 
-async def fetch_gemini_sentence(ws: WebSocket, signed_words: list):
+class SentenceRequest(BaseModel):
+    words: list[str]
+
+
+async def synthesize_sentence(signed_words: list[str]) -> str:
     print(f"\n[Gemini] Translating buffer: {signed_words}")
     prompt = (
         "You are an Indian Sign Language (ISL) translator. Convert the following sequence of recognized "
@@ -215,10 +224,24 @@ async def fetch_gemini_sentence(ws: WebSocket, signed_words: list):
             fluent_sentence += "."
         print(f"[Gemini] Used fallback: {fluent_sentence}")
 
+    return fluent_sentence
+
+
+async def fetch_gemini_sentence(ws: WebSocket, signed_words: list):
+    fluent_sentence = await synthesize_sentence(signed_words)
     try:
         await ws.send_json({"type": "sentence", "text": fluent_sentence})
     except Exception:
         pass
+
+
+@app.post("/api/sentence")
+async def create_sentence(payload: SentenceRequest) -> dict[str, str]:
+    words = [w.strip() for w in payload.words if isinstance(w, str) and w.strip()][:50]
+    if not words:
+        raise HTTPException(status_code=400, detail="Missing non-empty 'words' list")
+    sentence = await synthesize_sentence(words)
+    return {"sentence": sentence}
 
 
 @app.get("/health")

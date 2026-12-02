@@ -178,8 +178,11 @@
   </div>
 </div>
 
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/holistic@0.5.1675471629/holistic.js" crossorigin="anonymous"></script>
 <script src="assets/site.js"></script>
 <script src="assets/vocab.js"></script>
+<script src="assets/isl-engine.js"></script>
 <script>
   // Setup the video element to hide the fallback UI when playing
   const avatarFallback = document.getElementById("avatarFallback");
@@ -280,65 +283,53 @@
   const badgeText = document.getElementById("badgeText");
   const subtitleText = document.getElementById("subtitleText");
 
-  let ws = null;
+  let recognizer = null;
   let active = false;
-  let reconnectTimer = null;
-  let frameTimer = null;
-  let sendingFrame = false;
 
   function setSessionUI(state) {
     camDot.className = "status-dot" + (state === "on" ? " is-on" : state === "warn" ? " is-warn" : "");
     badgeDot.className = "status-dot" + (state === "on" ? " is-on" : state === "warn" ? " is-warn" : "");
-    badgeText.textContent = state === "on" ? "Live" : state === "warn" ? "Reconnecting" : "Standby";
+    badgeText.textContent = state === "on" ? "Live" : state === "warn" ? "Loading" : "Standby";
   }
 
-  function connectSocket() {
-    const proto = location.protocol === "https:" ? "wss" : "ws";
-    ws = new WebSocket(`${proto}://${location.host}/ws`);
-    ws.onopen = () => { setSessionUI("on"); sendFrame(); };
-    ws.onmessage = (event) => {
-      if (!active) return;
-      try {
-        const data = JSON.parse(event.data);
-        if (data.type === "word") {
-          subtitleText.textContent = data.text + "…";
-        } else if (data.type === "sentence") {
-          subtitleText.textContent = data.text;
-          appendMessage(data.text, "signer");
-          speak(data.text);
-        }
-      } catch (_) { }
-    };
-    ws.onerror = () => setSessionUI("warn");
-    ws.onclose = () => {
-      if (active) {
-        setSessionUI("warn");
-        reconnectTimer = setTimeout(connectSocket, 1200);
-      }
-    };
-  }
-
-  function sendFrame() {
-    if (!active || !ws || ws.readyState !== WebSocket.OPEN || video.readyState < 2) return;
-    const w = video.videoWidth, h = video.videoHeight;
-    if (!w || !h) return;
-    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-
-    if (!sendingFrame) {
-      ctx.drawImage(video, 0, 0, w, h);
-      sendingFrame = true;
-      canvas.toBlob(
-        (blob) => {
-          if (blob && ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(blob);
+  function startRecognizer() {
+    if (!recognizer) {
+      recognizer = new ISLRecognizer({
+        video,
+        canvas,
+        enableSentences: true,
+        onStatus: (state, label) => {
+          if (!active) return;
+          if (state === "loading") {
+            setSessionUI("warn");
+            camStatusText.textContent = label || "Loading AI models…";
+            subtitleText.textContent = "Loading sign model…";
+          } else if (state === "ready") {
+            setSessionUI("on");
+            camStatusText.textContent = label || "Camera active";
+            subtitleText.textContent = "Watching for signs…";
           }
-          sendingFrame = false;
         },
-        "image/jpeg",
-        0.7
-      );
+        onWord: (text) => {
+          if (!active) return;
+          subtitleText.textContent = text + "…";
+        },
+        onSentence: (text) => {
+          if (!active) return;
+          subtitleText.textContent = text;
+          appendMessage(text, "signer");
+          speak(text);
+        },
+        onError: (err) => {
+          console.error("[ISLRecognizer]", err);
+          if (!active) return;
+          setSessionUI("warn");
+          camStatusText.textContent = "Model load error";
+          showToast("Could not load sign recognition models. Please refresh and try again.", "error");
+        },
+      });
     }
-    frameTimer = setTimeout(sendFrame, 120);
+    recognizer.start();
   }
 
   startBtn.addEventListener("click", async () => {
@@ -355,11 +346,9 @@
       video.style.objectFit = "contain";
       video.style.background = "#000";
       video.style.transform = "scaleX(-1)";
-      camStatusText.textContent = "Camera active";
-      subtitleText.textContent = "Watching for signs…";
       startBtn.style.display = "none";
       stopBtn.style.display = "inline-flex";
-      connectSocket();
+      startRecognizer();
     } catch (err) {
       showToast("Camera access was denied or unavailable.");
     }
@@ -368,9 +357,7 @@
   stopBtn.addEventListener("click", stopSession);
   function stopSession() {
     active = false;
-    clearTimeout(reconnectTimer);
-    clearTimeout(frameTimer);
-    if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+    if (recognizer) recognizer.stop();
     if (video.srcObject) video.srcObject.getTracks().forEach((t) => t.stop());
     video.srcObject = null;
     video.style.display = "none";
